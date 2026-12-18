@@ -22,7 +22,10 @@ from print_queue import (
 )
 
 
-from converter import scale_pdf
+from converter import (
+    scale_label,
+    scale_pdf
+)
 
 from printer import (
     printer_ready,
@@ -169,7 +172,7 @@ def notify_printing(
 
         f"📚 Копии: {job['copies']}\n"
 
-        f"🔍 Масштаб: {job['scale'] if 'scale' in job.keys() else 100}%\n"
+        f"🔍 Масштаб: {scale_label(job['scale'] if 'scale' in job.keys() else 100, job['scale_mode'] if 'scale_mode' in job.keys() else 'percent')}\n"
     )
 
     send_telegram_message(
@@ -421,14 +424,26 @@ def process_job(
 
     try:
 
+        scale = job["scale"] if "scale" in job.keys() else 100
+
+        scale_mode = (
+            job["scale_mode"]
+            if "scale_mode" in job.keys()
+            else "percent"
+        )
+
+        # Та же функция и те же параметры, что использует
+        # предпросмотр в боте, поэтому превью совпадает
+        # с тем, что уйдёт на принтер.
         print_path = scale_pdf(
             job["file_path"],
-            job["scale"] if "scale" in job.keys() else 100,
+            scale,
             os.path.join(
                 os.path.dirname(job["file_path"]),
                 f"print_scale_{job['id']}.pdf"
             ),
-            job["orientation"]
+            job["orientation"],
+            scale_mode
         )
 
         result = print_file(

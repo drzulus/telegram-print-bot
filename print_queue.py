@@ -55,6 +55,8 @@ def init_db():
 
                 scale INTEGER NOT NULL DEFAULT 100,
 
+                scale_mode TEXT NOT NULL DEFAULT 'percent',
+
                 status TEXT NOT NULL DEFAULT 'pending',
 
                 created_at TEXT NOT NULL,
@@ -112,6 +114,20 @@ def init_db():
                 """
             )
 
+        # Новый режим масштабирования. У старых записей
+        # применяется значение по умолчанию 'percent',
+        # то есть прежнее поведение сохранено.
+
+        if "scale_mode" not in columns:
+
+            conn.execute(
+                """
+                ALTER TABLE print_jobs
+                ADD COLUMN scale_mode TEXT NOT NULL
+                DEFAULT 'percent'
+                """
+            )
+
         conn.commit()
 
         conn.close()
@@ -126,7 +142,8 @@ def add_job(
     pages,
     copies,
     orientation,
-    scale=100
+    scale=100,
+    scale_mode="percent"
 ):
 
     with _db_lock:
@@ -155,13 +172,15 @@ def add_job(
 
                 scale,
 
+                scale_mode,
+
                 status,
 
                 created_at
 
             )
 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
 
             (
@@ -182,6 +201,8 @@ def add_job(
                 orientation,
 
                 scale,
+
+                scale_mode,
 
                 datetime.now().isoformat(
                     timespec="seconds"

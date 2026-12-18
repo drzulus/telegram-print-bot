@@ -35,7 +35,8 @@ from config import (
 
 from converter import (
     prepare_file,
-    scale_pdf
+    scale_pdf,
+    scale_label
 )
 
 
@@ -249,6 +250,20 @@ def build_keyboard(
         [
 
             InlineKeyboardButton(
+                "📄 Вписать A4",
+                callback_data=f"scale:{job['id']}:fit"
+            ),
+
+            InlineKeyboardButton(
+                "🖼 Заполнить A4",
+                callback_data=f"scale:{job['id']}:fill"
+            )
+
+        ],
+
+        [
+
+            InlineKeyboardButton(
                 "📄 Все страницы",
                 callback_data=(
                     f"pages:"
@@ -332,7 +347,8 @@ def job_text(
 
         f"📚 Копии: {job['copies']}\n"
 
-        f"🔍 Масштаб: {job.get('scale', 100)}%\n\n"
+        f"🔍 Масштаб: "
+        f"{scale_label(job.get('scale', 100), job.get('scale_mode', 'percent'))}\n\n"
 
         "Выберите параметры печати."
     )
@@ -616,7 +632,8 @@ async def queue_command(
             f"📚 Копии: "
             f"{row['copies']}\n"
 
-            f"🔍 Масштаб: {row['scale'] if 'scale' in row.keys() else 100}%\n"
+            f"🔍 Масштаб: "
+            f"{scale_label(row['scale'] if 'scale' in row.keys() else 100, row['scale_mode'] if 'scale_mode' in row.keys() else 'percent')}\n"
 
             f"📐 "
             f"{orientation_text(row['orientation'])}\n"
@@ -1180,6 +1197,9 @@ async def handle_document(
         "scale":
             100,
 
+        "scale_mode":
+            "percent",
+
         "queue_id":
             None
     }
@@ -1303,6 +1323,9 @@ async def handle_photo(
         "scale":
             100,
 
+        "scale_mode":
+            "percent",
+
         "queue_id":
             None
     }
@@ -1356,15 +1379,21 @@ async def update_preview(
     job
 ):
 
+    # Тот же scale_pdf и те же параметры,
+    # что использует worker перед печатью,
+    # поэтому превью совпадает с бумажным результатом.
+    scale_mode = job.get("scale_mode", "percent")
+
     preview_pdf = await asyncio.to_thread(
         scale_pdf,
         job["pdf"],
         job.get("scale", 100),
         os.path.join(
             job["dir"],
-            f"preview_scale_{job.get('scale', 100)}_{job['orientation']}.pdf"
+            f"preview_{scale_mode}_{job.get('scale', 100)}_{job['orientation']}.pdf"
         ),
-        job["orientation"]
+        job["orientation"],
+        scale_mode
     )
 
     preview = await asyncio.to_thread(
@@ -1508,16 +1537,29 @@ async def callback(
 
     if action == "scale":
 
+        value = data[2] if len(data) > 2 else ""
+
+        # Режимы вписывания в лист A4.
+        if value in ("fit", "fill"):
+            job["scale_mode"] = value
+
+            await update_preview(query, job)
+            return
+
         try:
-            scale = int(data[2])
-        except (IndexError, ValueError):
+            scale = int(value)
+        except ValueError:
+            await query.answer("Недопустимый масштаб.", show_alert=True)
             return
 
         if scale not in (50, 75, 100, 125, 150, 200):
             await query.answer("Недопустимый масштаб.", show_alert=True)
             return
 
+        # Любой процентный масштаб выключает режим A4.
         job["scale"] = scale
+        job["scale_mode"] = "percent"
+
         await update_preview(query, job)
         return
 
@@ -1690,7 +1732,9 @@ async def callback(
 
                 job["orientation"],
 
-                job.get("scale", 100)
+                job.get("scale", 100),
+
+                job.get("scale_mode", "percent")
             )
 
 
@@ -1713,7 +1757,8 @@ async def callback(
 
                     f"📚 Копии: {job['copies']}\n"
 
-                    f"🔍 Масштаб: {job.get('scale', 100)}%\n"
+                    f"🔍 Масштаб: "
+                    f"{scale_label(job.get('scale', 100), job.get('scale_mode', 'percent'))}\n"
 
                     f"📐 Ориентация: "
                     f"{orientation_text(job['orientation'])}\n\n"
