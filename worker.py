@@ -6,10 +6,12 @@ import json
 import urllib.request
 import urllib.error
 import html
+from pathlib import Path
 
 
 from print_queue import (
     init_db,
+    get_queue,
     get_next_job,
     get_job,
     mark_printing,
@@ -30,7 +32,8 @@ from printer import (
 
 
 from config import (
-    BOT_TOKEN
+    BOT_TOKEN,
+    TEMP_DIR
 )
 
 
@@ -53,6 +56,10 @@ logger = logging.getLogger(
 CHECK_INTERVAL = 5
 
 PRINT_TIMEOUT = 600
+
+CLEANUP_INTERVAL = 6 * 3600
+
+ORPHAN_MAX_AGE_HOURS = 24
 
 
 def send_telegram_message(
@@ -578,9 +585,92 @@ def process_job(
         return True
 
 
+def cleanup_orphan_job_dirs(
+    max_age_hours=ORPHAN_MAX_AGE_HOURS
+):
+    """Удалить каталоги в TEMP_DIR, которых нет
+    среди активных заданий и которые старше
+    max_age_hours."""
+
+    temp_root = Path(TEMP_DIR)
+
+    if not temp_root.is_dir():
+        return
+
+    cutoff = time.time() - (
+        max_age_hours * 3600
+    )
+
+    # Каталоги заданий, которые ещё в работе.
+    active_paths = set()
+
+    try:
+        for job in get_queue():
+            file_path = job["file_path"]
+
+            if not file_path:
+                continue
+
+            active_paths.add(
+                Path(file_path)
+                .parent
+                .resolve()
+            )
+    except Exception:
+        logger.exception(
+            "Не удалось прочитать активные "
+            "задания для очистки."
+        )
+        return
+
+    removed = 0
+
+    for item in temp_root.iterdir():
+
+        try:
+            if not item.is_dir():
+                continue
+
+            # Не трогаем то, что в работе.
+            if item.resolve() in active_paths:
+                continue
+
+            if item.stat().st_mtime >= cutoff:
+                continue
+
+            shutil.rmtree(
+                item,
+                ignore_errors=True
+            )
+
+            removed += 1
+
+            logger.info(
+                "Удалён сиротский каталог: %s",
+                item
+            )
+
+        except Exception:
+            logger.exception(
+                "Не удалось проверить или "
+                "удалить %s",
+                item
+            )
+
+    if removed:
+        logger.info(
+            "Очистка jobs/: удалено %s "
+            "каталогов.",
+            removed
+        )
+
+
 def main():
 
     init_db()
+
+
+    cleanup_orphan_job_dirs()
 
 
     # Если worker был убит во время печати,
@@ -594,9 +684,23 @@ def main():
     )
 
 
+    last_cleanup = time.time()
+
+
     while True:
 
         try:
+
+            # Периодическая очистка
+            # старых каталогов.
+            if (
+                time.time()
+                - last_cleanup
+                >= CLEANUP_INTERVAL
+            ):
+                cleanup_orphan_job_dirs()
+
+                last_cleanup = time.time()
 
             job = get_next_job()
 
