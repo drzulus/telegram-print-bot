@@ -1,0 +1,650 @@
+import os
+import time
+import shutil
+import logging
+import json
+import urllib.request
+import urllib.error
+import html
+
+
+from print_queue import (
+    init_db,
+    get_next_job,
+    get_job,
+    mark_printing,
+    mark_completed,
+    mark_failed,
+    mark_cancelled,
+    recover_stuck_jobs
+)
+
+
+from converter import scale_pdf
+
+from printer import (
+    printer_ready,
+    print_file,
+    is_cups_job_active
+)
+
+
+from config import (
+    BOT_TOKEN
+)
+
+
+logging.basicConfig(
+    level=logging.INFO,
+
+    format=(
+        "%(asctime)s "
+        "[%(levelname)s] "
+        "%(message)s"
+    )
+)
+
+
+logger = logging.getLogger(
+    "telegram-print-worker"
+)
+
+
+CHECK_INTERVAL = 5
+
+PRINT_TIMEOUT = 600
+
+
+def send_telegram_message(
+    chat_id,
+    text
+):
+
+    if not BOT_TOKEN:
+
+        logger.warning(
+            "BOT_TOKEN не задан. "
+            "Уведомление не отправлено."
+        )
+
+        return False
+
+    if not chat_id:
+
+        logger.warning(
+            "chat_id отсутствует. "
+            "Уведомление не отправлено."
+        )
+
+        return False
+
+    url = (
+        "https://api.telegram.org/bot"
+        f"{BOT_TOKEN}/sendMessage"
+    )
+
+    payload = {
+
+        "chat_id":
+            chat_id,
+
+        "text":
+            text,
+
+        "parse_mode":
+            "HTML"
+    }
+
+    data = json.dumps(
+        payload
+    ).encode(
+        "utf-8"
+    )
+
+    request = urllib.request.Request(
+        url,
+
+        data=data,
+
+        headers={
+            "Content-Type":
+                "application/json"
+        },
+
+        method="POST"
+    )
+
+    try:
+
+        with urllib.request.urlopen(
+            request,
+            timeout=15
+        ) as response:
+
+            response.read()
+
+        return True
+
+    except Exception:
+
+        logger.exception(
+            "Не удалось отправить "
+            "уведомление Telegram."
+        )
+
+        return False
+
+
+def notify_printing(
+    job
+):
+
+    filename = html.escape(
+        job["filename"]
+    )
+
+    pages = (
+        html.escape(job["pages"])
+        if job["pages"]
+        else
+        "Все"
+    )
+
+    text = (
+
+        "🟡 <b>Печатается</b>\n\n"
+
+        f"🆔 Задание: #{job['id']}\n"
+
+        f"📄 {filename}\n"
+
+        f"📑 Страницы: {pages}\n"
+
+        f"📚 Копии: {job['copies']}\n"
+
+        f"🔍 Масштаб: {job['scale'] if 'scale' in job.keys() else 100}%\n"
+    )
+
+    send_telegram_message(
+        job["chat_id"]
+        or job["telegram_user_id"],
+
+        text
+    )
+
+
+def notify_completed(
+    job
+):
+
+    filename = html.escape(
+        job["filename"]
+    )
+
+    text = (
+
+        "✅ <b>Напечатано</b>\n\n"
+
+        f"🆔 Задание: #{job['id']}\n"
+
+        f"📄 {filename}\n"
+
+        "Принтер завершил обработку "
+        "задания."
+    )
+
+    send_telegram_message(
+        job["chat_id"]
+        or job["telegram_user_id"],
+
+        text
+    )
+
+
+def notify_failed(
+    job,
+    error
+):
+
+    filename = html.escape(
+        job["filename"]
+    )
+
+    error_text = html.escape(
+        str(error)
+    )
+
+    text = (
+
+        "❌ <b>Ошибка печати</b>\n\n"
+
+        f"🆔 Задание: #{job['id']}\n"
+
+        f"📄 {filename}\n\n"
+
+        f"<code>{error_text}</code>"
+    )
+
+    send_telegram_message(
+        job["chat_id"]
+        or job["telegram_user_id"],
+
+        text
+    )
+
+
+def notify_cancelled(
+    job
+):
+
+    filename = html.escape(
+        job["filename"]
+    )
+
+    text = (
+
+        "❌ <b>Печать отменена</b>\n\n"
+
+        f"🆔 Задание: #{job['id']}\n"
+
+        f"📄 {filename}"
+    )
+
+    send_telegram_message(
+        job["chat_id"]
+        or job["telegram_user_id"],
+
+        text
+    )
+
+
+def cleanup_job_file(
+    job
+):
+
+    try:
+
+        job_dir = os.path.dirname(
+            job["file_path"]
+        )
+
+        if os.path.isdir(
+            job_dir
+        ):
+
+            shutil.rmtree(
+                job_dir,
+                ignore_errors=True
+            )
+
+    except Exception:
+
+        logger.exception(
+            "Не удалось удалить "
+            "временные файлы "
+            "задания #%s",
+            job["id"]
+        )
+
+
+def wait_for_cups_job(
+    job_id,
+    cups_job_id
+):
+
+    if not cups_job_id:
+
+        # Если CUPS не вернул ID,
+        # считаем отправку успешной.
+
+        return True, None
+
+
+    started = time.time()
+
+
+    while True:
+
+        # Проверяем, не отменил ли пользователь
+        # задание через Telegram.
+
+        current_job = get_job(
+            job_id
+        )
+
+        if current_job:
+
+            if current_job["status"] == "cancelled":
+
+                logger.info(
+                    "Задание #%s отменено пользователем.",
+                    job_id
+                )
+
+                return (
+                    False,
+                    "cancelled"
+                )
+
+
+        # Проверяем, осталось ли задание
+        # в очереди CUPS.
+
+        active = is_cups_job_active(
+            cups_job_id
+        )
+
+
+        if not active:
+
+            # Задание исчезло из очереди CUPS.
+            # Это означает, что CUPS его обработал.
+
+            return True, None
+
+
+        if (
+            time.time()
+            - started
+            > PRINT_TIMEOUT
+        ):
+
+            return (
+                False,
+                "Истекло время ожидания "
+                "завершения задания CUPS."
+            )
+
+
+        time.sleep(
+            2
+        )
+
+
+def process_job(
+    job
+):
+
+    job_id = job["id"]
+
+
+    logger.info(
+        "Обработка задания #%s: %s",
+        job_id,
+        job["filename"]
+    )
+
+
+    # ---------------------------------------------------------
+    # Проверяем принтер
+    # ---------------------------------------------------------
+
+    ready, error = printer_ready()
+
+
+    if not ready:
+
+        logger.warning(
+            "Принтер не готов: %s",
+            error
+        )
+
+        # Оставляем pending.
+        return False
+
+
+    # ---------------------------------------------------------
+    # Перед печатью ещё раз проверяем,
+    # не было ли задание отменено.
+    # ---------------------------------------------------------
+
+    current_job = get_job(
+        job_id
+    )
+
+    if not current_job:
+
+        return True
+
+
+    if current_job["status"] != "pending":
+
+        return True
+
+
+    try:
+
+        print_path = scale_pdf(
+            job["file_path"],
+            job["scale"] if "scale" in job.keys() else 100,
+            os.path.join(
+                os.path.dirname(job["file_path"]),
+                f"print_scale_{job['id']}.pdf"
+            ),
+            job["orientation"]
+        )
+
+        result = print_file(
+            print_path,
+
+            job["copies"],
+
+            job["pages"],
+
+            job["orientation"]
+        )
+
+
+        cups_job_id = (
+            result["cups_job_id"]
+        )
+
+
+        logger.info(
+            "Задание #%s отправлено в CUPS: %s",
+            job_id,
+            result["output"]
+        )
+
+
+        # -----------------------------------------------------
+        # Переводим в printing
+        # -----------------------------------------------------
+
+        mark_printing(
+            job_id,
+            cups_job_id
+        )
+
+
+        # -----------------------------------------------------
+        # Обновляем объект job после записи в БД
+        # -----------------------------------------------------
+
+        job = get_job(
+            job_id
+        )
+
+
+        # -----------------------------------------------------
+        # Уведомляем пользователя
+        # -----------------------------------------------------
+
+        notify_printing(
+            job
+        )
+
+
+        # -----------------------------------------------------
+        # Ждём фактического завершения
+        # -----------------------------------------------------
+
+        success, wait_error = wait_for_cups_job(
+            job_id,
+            cups_job_id
+        )
+
+
+        # -----------------------------------------------------
+        # Если пользователь отменил задание
+        # -----------------------------------------------------
+
+        if wait_error == "cancelled":
+
+            cleanup_job_file(
+                job
+            )
+
+            return True
+
+
+        if not success:
+
+            raise RuntimeError(
+                wait_error
+            )
+
+
+        # -----------------------------------------------------
+        # Успешно завершено
+        # -----------------------------------------------------
+
+        mark_completed(
+            job_id
+        )
+
+
+        logger.info(
+            "Задание #%s успешно завершено.",
+            job_id
+        )
+
+
+        notify_completed(
+            job
+        )
+
+
+        cleanup_job_file(
+            job
+        )
+
+
+        return True
+
+
+    except Exception as e:
+
+        logger.exception(
+            "Ошибка печати задания #%s",
+            job_id
+        )
+
+
+        # Получаем актуальное состояние.
+        current_job = get_job(
+            job_id
+        )
+
+
+        if current_job:
+
+            if current_job["status"] == "cancelled":
+
+                cleanup_job_file(
+                    current_job
+                )
+
+                return True
+
+
+        mark_failed(
+            job_id,
+            e
+        )
+
+
+        notify_failed(
+            job,
+            e
+        )
+
+
+        cleanup_job_file(
+            job
+        )
+
+
+        return True
+
+
+def main():
+
+    init_db()
+
+
+    # Если worker был убит во время печати,
+    # возвращаем задание обратно в pending.
+
+    recover_stuck_jobs()
+
+
+    logger.info(
+        "Telegram Print Worker запущен."
+    )
+
+
+    while True:
+
+        try:
+
+            job = get_next_job()
+
+
+            if job is None:
+
+                time.sleep(
+                    CHECK_INTERVAL
+                )
+
+                continue
+
+
+            processed = process_job(
+                job
+            )
+
+
+            if not processed:
+
+                # Принтер временно недоступен.
+                # Оставляем pending.
+
+                time.sleep(
+                    10
+                )
+
+
+        except KeyboardInterrupt:
+
+            logger.info(
+                "Worker остановлен."
+            )
+
+            break
+
+
+        except Exception:
+
+            logger.exception(
+                "Критическая ошибка worker."
+            )
+
+            time.sleep(
+                10
+            )
+
+
+if __name__ == "__main__":
+
+    main()
