@@ -1362,8 +1362,9 @@ async def update_preview(
         job.get("scale", 100),
         os.path.join(
             job["dir"],
-            f"preview_scale_{job.get('scale', 100)}.pdf"
-        )
+            f"preview_scale_{job.get('scale', 100)}_{job['orientation']}.pdf"
+        ),
+        job["orientation"]
     )
 
     preview = await asyncio.to_thread(
